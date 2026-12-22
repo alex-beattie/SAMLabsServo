@@ -351,6 +351,9 @@ dialog .option{width:100%;text-align:left;justify-content:flex-start;gap:13px;pa
 dialog .selected{background:#ecfafa}
 dialog hr{border:none;border-bottom:1px solid var(--edge);margin:12px 0}
 .helptext{margin:12px 0}
+.linkChoices{display:grid;gap:10px}
+.linkChoices button{width:100%;min-height:46px;border-radius:13px}
+.linkNote{padding:12px 14px;border-radius:12px;background:#ecf8f8;color:#135762}
 @media(min-height:940px) and (min-width:1000px){
  #library{width:252px}.blockpick{min-height:56px}
  #shelf section+section{margin-top:12px;padding-top:12px}
@@ -600,7 +603,7 @@ dialog hr{border:none;border-bottom:1px solid var(--edge);margin:12px 0}
       </div>
     </section>
     <footer id="monitor">
-      <div class="monitor-title"><div class="serveIcon" id="motorIcon"></div><div><b>Smart Servo</b><span id="mode">Connecting</span></div></div>
+      <div class="monitor-title"><div class="serveIcon" id="motorIcon"></div><div><b id="deviceLabel">Smart Servo</b><span id="mode">Connecting</span></div></div>
       <dl id="readouts">
         <div><dt><i data-icon="angle"></i>Angle</dt><dd><span id="angle">–</span>°</dd></div>
         <div><dt><i data-icon="speed"></i>Speed</dt><dd><span id="rpm">–</span><small> RPM</small></dd></div>
@@ -626,6 +629,7 @@ const pretty = (value, places=1) => value == null ? '–' : Number(value.toFixed
 const fmt = (value, places=1) => value == null ? '–' : Number(value).toFixed(places).replace(/^-0([.]0+)?$/, '0$1');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const lines = {
+  ble:'M5 6l13 12-6 4V2l6 4L5 18',
   blocks:'M3 4h7v7H3zM14 3h7v7h-7zM4 15h7v6H4zM15 14h6v7h-6z',
   pad:'M7 6h10q4 0 5 10c.3 4-2.7 5-5 2l-2-2H9l-2 2c-2.3 3-5.3 2-5-2Q3 6 7 6ZM6 11h4m-2-2v4m7-2h.1m2.3 2h.1',
   tune:'M3 5h9m4 0h5M3 12h3m4 0h11M3 19h10m4 0h4M16 5a2 2 0 1 1-4 0 2 2 0 1 1 4 0M10 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0M17 19a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
@@ -1151,13 +1155,14 @@ canvas.onpointerup=canvas.onpointercancel=canvas.onlostpointercapture=e=>{
 
 // The browser evaluates the block graph. Only a change in the final target crosses
 // the link. The ESP32 continues to do the two PID calculations on each sample.
-const localFile=location.protocol==='file:' || location.pathname.endsWith('.html');
+const localFile=location.protocol==='file:' || location.protocol==='https:' || location.pathname.endsWith('.html');
 let transport=localFile?'sim':'wifi';
 const newClient=()=>Math.random().toString(36).slice(2,11)+Date.now().toString(36);
 let client=newClient();
 const modes={stopped:'Stopped',check:'Checking direction',position:'Holding',velocity:'Speed control'};
 let latest=null,online=false,spec=null,active=null,dirty=false,edits=0,boot=-1,tuneRev=-1;
-let usb=null,portBusy=false,portEpoch=0,issued=0,received=0,submitting=false,polling=false;
+let usb=null,ble=null,portBusy=false,portEpoch=0,issued=0,received=0,submitting=false,polling=false;
+const missingLink=()=>transport==='usb'&&!usb || transport==='ble'&&!ble?.ready;
 let points=[],sampleSeq=0,disconnectText='',errorText='',runTimer,lastSend=0;
 let stopPending=false,runHasMotor=false,heldKeys=new Set();
 const activeDevice=()=>online&&latest&&!latest.otherOwner;
@@ -1313,7 +1318,7 @@ function stopAll() {
   const wasLocal=playing&&!runHasMotor;
   endProject();hint('');
   if(wasLocal&&latest?.otherOwner)return;
-  if(transport==='usb'&&!usb)return;
+  if(missingLink())return;
   return command('stop');
 }
 function fault(text){
@@ -1347,7 +1352,7 @@ el('help').onclick=()=>{
     '<li>Tap two dots to connect an output to an input, or drag between them. Tap a wire to remove it. A signal can go to several blocks.</li>'+
     '<li>Tap the three dots to change a block. Smart Servo accepts degrees or RPM. Button and Keyboard send 0 on release.</li>'+
     '<li>Press <b>Stop</b> to release the shaft and reset the project. Keep the page visible while running.</li></ol>'+
-    '<p>Use <b>Control</b> to check direction, set zero and drive the shaft directly. Use <b>Tuning</b> for response plots and PID gains.</p>'+
+    '<p>The local page starts in the simulator. Choose <b>Connect</b>, then <b>Connect Bluetooth</b> and pick your motor. Use <b>Control</b> to check direction, set zero and drive the shaft directly. Use <b>Tuning</b> for response plots and PID gains.</p>'+
     '<hr><p class="muted">Tufts senior design prototype for SAM Labs. The Smart Servo and shaft encoder use your connected board. Other blocks run here in the browser.</p>');
 };
 
@@ -1461,7 +1466,7 @@ function updateControls() {
   const motorInGraph=project.nodes.some(n=>n.type==='servo'&&n.from!==null);
   el('run').disabled=!!(playing||stopPending|| (motorInGraph && !ready));
   el('run').querySelector('span').textContent=playing?'Running':'Run';
-  el('stop').disabled=transport==='usb'&&!usb;
+  el('stop').disabled=missingLink()&&!playing;
   el('undo').disabled=playing||!undo.length;
   el('redo').disabled=playing||!redo.length;
   el('tip').textContent=playing?'Project running. Press Stop to edit.':'Drag blocks to move them. Join dots to connect.';
@@ -1489,10 +1494,14 @@ function updateControls() {
 }
 function updateConnection() {
   const sim=transport==='sim';
-  const kind=sim?'monitor':transport;
+  const kind=sim||missingLink()?'ble':transport;
   const channel=transport==='usb'?'USB':'Wi-Fi';
-  const label=sim?'Simulator':!online?'Disconnected':channel+'<span class="connected"> connected</span>';
-  el('link').innerHTML=icon(kind)+'<span id="linkInfo">'+label+'</span>'+icon('down');
+  const label=sim||missingLink()?'Connect':!online?'Connecting…':transport==='ble'?ble.name:channel+'<span class="connected"> connected</span>';
+  el('link').innerHTML=icon(kind)+'<span id="linkInfo"></span>'+icon('down');
+  if(transport==='ble')el('linkInfo').textContent=label;
+  else el('linkInfo').innerHTML=label;
+  el('link').title=transport==='ble'&&online?'Bluetooth connected to '+ble.name:'Connection options';
+  el('deviceLabel').textContent=sim?'Simulator':'Smart Servo';
   el('modelHint').hidden=!sim;
   el('save').textContent=sim?'Save in demo':'Save to motor';
 }
@@ -1694,6 +1703,160 @@ el('defaults').onclick=()=>{
 el('resetGains').onclick=()=>{setFields(active);dirty=false;edits++;updateControls();};
 el('save').onclick=()=>command('saveTune');
 
+// Servo Lab GATT v1. These UUIDs, opcodes and packet fields match main.py.
+const bleService='493a95c8-ae75-48a4-bbf8-daa9dc384cbf';
+const bleRx='493a95c9-ae75-48a4-bbf8-daa9dc384cbf';
+const bleTx='493a95ca-ae75-48a4-bbf8-daa9dc384cbf';
+const bleOps=['poll','stop','position','velocity','check','zero','saveTune','tune'];
+const bleModes=['stopped','check','position','velocity'];
+const bleHold=[null,'seeking','settling','settled'];
+const bleValues=['angle','rpm','duty','target','limit','errorDeg','cs','loopMs','worstMs','atLimitPct','ceilingPct'];
+function bleFrames(m) {
+  // One 20-byte write for motion, Stop, calibration, save or a heartbeat.
+  const op=bleOps.indexOf(m.action);
+  if(op<0)throw Error('Unknown motor command.');
+  const changes=m.action==='tune'?new TextEncoder().encode(JSON.stringify(m.changes)):null;
+  if(changes?.length>768)throw Error('Tuning request too large.');
+  const count=changes?Math.ceil((8+changes.length)/16):1;
+  const body=new Uint8Array(16*count),v=new DataView(body.buffer);
+  v.setUint32(0,m.boot,true);v.setUint32(4,m.revision,true);
+  if(m.action==='poll'){
+    v.setUint32(8,m.after,true);v.setInt32(12,m.tuneRev,true);
+  }else if(m.action==='position'){
+    v.setFloat32(8,m.angle,true);v.setFloat32(12,m.limit,true);
+  }else if(m.action==='velocity')v.setFloat32(8,m.rpm,true);
+  else if(changes)body.set(changes,8);
+  return Array.from({length:count},(_,i)=>{
+    const packet=new Uint8Array(20);
+    packet.set([m.id&255,op,i,count]);
+    packet.set(body.subarray(i*16,i*16+16),4);
+    return packet;
+  });
+}
+function bleState(link,bytes) {
+  if(bytes[0]===0)return {error:new TextDecoder().decode(bytes.subarray(1))};
+  if(bytes[0]!==1 || bytes.length<65 || bytes[1]>=bleModes.length || bytes[2]>=bleHold.length)
+    throw Error('Unexpected Bluetooth reply. Check that both files are up to date.');
+  const v=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  const flags=bytes[3],n=bytes[64],end=65+10*n;
+  if(n>12||end>bytes.length)throw Error('Incomplete Bluetooth telemetry.');
+  const extra=end===bytes.length?{}:JSON.parse(new TextDecoder().decode(bytes.subarray(end)));
+  if(extra.spec){
+    link.limits={};
+    for(const key of ['max','defaultLimit','dwellMs','holdRpm','tolDeg'])link.limits[key]=extra[key];
+  }
+  const s={...link.limits,note:'',sensor:'',...extra,mode:bleModes[bytes[1]],holdState:bleHold[bytes[2]],
+    sign:(flags>>3)-1,otherOwner:!!(flags&1),unsaved:!!(flags&2),saturated:!!(flags&4),
+    boot:v.getUint32(4,true),revision:v.getUint32(8,true),tuneRev:v.getUint32(12,true),
+    seq:v.getUint32(16,true),rows:[]};
+  if(!link.limits||(!extra.spec&&s.boot!==boot))throw Error('Reconnect to load the motor settings.');
+  bleValues.forEach((key,i)=>{
+    const value=v.getFloat32(20+i*4,true);
+    s[key]=Number.isFinite(value)?value:null;
+  });
+  for(let i=65;i<end;i+=10){
+    s.rows.push([v.getUint32(i,true),v.getInt16(i+4,true),v.getInt16(i+6,true),v.getInt16(i+8,true)]);
+  }
+  return s;
+}
+function bleNotification(link,event){
+  const p=link.pending;
+  if(!p||ble!==link)return;
+  const value=event.target.value;
+  const b=new Uint8Array(value.buffer,value.byteOffset,value.byteLength);
+  if(b[0]!==p.tag)return; // Notification for a poll superseded by a command.
+  try{
+    const i=b[1],n=b[2];
+    if(b.length<4||b.length>20||!n||i>=n||i!==p.next||(i+1<n&&b.length!==20)||(i&&n!==p.count))
+      throw Error('Bluetooth packet lost. Reconnect to continue.');
+    if(i===0){p.count=n;p.data=new Uint8Array(n*17);}
+    p.data.set(b.subarray(3),i*17);
+    if(++p.next===n)p.finish(bleState(link,p.data.subarray(0,i*17+b.length-3)));
+  }catch(e){p.fail(e);}
+}
+function bleRequest(message){
+  const link=ble;
+  if(!link?.ready)return Promise.reject(Error('Bluetooth disconnected.'));
+  const frames=bleFrames(message);
+  // Commands can preempt a status response. Stop can preempt any operation.
+  // A write with a response must complete before starting another GATT write.
+  link.pending?.finish(null);
+  return new Promise((resolve,reject)=>{
+    const complete=(data,err)=>{
+      if(link.pending!==request)return;
+      clearTimeout(request.timer);link.pending=null;
+      if(err)reject(err);else resolve(data);
+    };
+    const request={tag:message.id&255,next:0,finish:s=>complete(s),fail:err=>complete(null,err)};
+    link.pending=request;
+    request.timer=setTimeout(()=>request.fail(Error('Motor reply timed out. Reconnect Bluetooth.')),
+      message.boot===-1?4000:message.action==='tune'?1800:1200);
+    link.writes=link.writes.then(async()=>{
+      for(const frame of frames){
+        if(ble!==link||link.pending!==request)return;
+        if(link.rx.writeValueWithResponse)await link.rx.writeValueWithResponse(frame);
+        else await link.rx.writeValue(frame);
+      }
+    }).catch(request.fail);
+  });
+}
+function closeBluetooth(link,reason='Bluetooth disconnected. Choose Connect to reconnect.'){
+  if(!link||ble!==link)return;
+  ble=null;link.ready=false;
+  clearTimeout(link.setupTimer);
+  link.device.removeEventListener('gattserverdisconnected',link.onLost);
+  link.tx?.removeEventListener('characteristicvaluechanged',link.onData);
+  link.pending?.finish(null);
+  try{link.device.gatt.disconnect();}catch{}
+  link.releaseTab?.();
+  if(modal.open&&el('bleInfo'))modal.close();
+  resetSession('ble');offline(reason);
+}
+async function openBluetooth(){
+  // The picker must be opened by the Connect Bluetooth button's click.
+  const device=await navigator.bluetooth.requestDevice({filters:[{services:[bleService]}]});
+  const name=/^SAM-[0-9A-F]{4}$/i.test(device.name)?device.name:'Bluetooth';
+  const link={device,name,writes:Promise.resolve(),ready:false,pending:null};
+  // Tabs can share a single OS connection. Keep a second tab from accidentally
+  // renewing this tab's drive timeout when the browser supports Web Locks.
+  if(device.id&&navigator.locks){
+    const closed=new Promise(resolve=>link.releaseTab=resolve);
+    const available=await new Promise(resolve=>{
+      navigator.locks.request('servo-lab-'+device.id,{ifAvailable:true},lock=>{
+        resolve(!!lock);
+        if(lock)return closed;
+      }).catch(()=>resolve(true)); // Locks may be unavailable for local files.
+    });
+    if(!available)throw Error('This motor is already connected in another tab.');
+  }
+  link.onLost=()=>closeBluetooth(link,'Bluetooth connection lost. Choose Connect and send a new command.');
+  link.onData=event=>bleNotification(link,event);
+  ble=link;resetSession('ble');offline('Connecting to '+link.name+'…');
+  device.addEventListener('gattserverdisconnected',link.onLost);
+  link.setupTimer=setTimeout(()=>closeBluetooth(link,'Connection timed out. Check motor power and try again.'),15000);
+  void connectGatt(link);
+}
+async function connectGatt(link){
+  const device=link.device;
+  try{
+    const server=await device.gatt.connect();
+    if(ble!==link){if(ble?.device!==device)server.disconnect();return;}
+    const service=await server.getPrimaryService(bleService);
+    link.rx=await service.getCharacteristic(bleRx);
+    link.tx=await service.getCharacteristic(bleTx);
+    if(ble!==link)return;
+    link.tx.addEventListener('characteristicvaluechanged',link.onData);
+    await link.tx.startNotifications();
+    if(ble!==link)return;
+    clearTimeout(link.setupTimer);
+    link.ready=true;updateConnection();
+    if(modal.open&&el('bleInfo'))modal.close();
+    void poll(); // No cached setpoint is sent on connection.
+  }catch(e){
+    closeBluetooth(link,'Could not connect. Check motor power and close other Bluetooth sessions. '+e.message);
+  }
+}
+
 // Wi-Fi and USB use the controller's existing revision, ownership and trace protocol.
 async function readPort(link) {
   const decoder=new TextDecoder();
@@ -1782,9 +1945,9 @@ async function send(action,fields={}) {
   const id=++issued,began=performance.now(),editAtSend=edits,epoch=portEpoch;
   const message={id,action,client,panel:2,boot,tuneRev,after:sampleSeq,revision:latest?.revision??-1,...fields};
   try {
-    const request={sim:simulator,wifi:wifiRequest,usb:usbRequest}[transport];
+    const request={sim:simulator,wifi:wifiRequest,usb:usbRequest,ble:bleRequest}[transport];
     const result=await request(message);
-    if(epoch!==portEpoch||id<received||stopPending&&action!=='stop')return;
+    if(!result||epoch!==portEpoch||id<received||stopPending&&action!=='stop')return;
     received=id;
     if(result.error) {
       if(action==='poll'||action==='stop')throw new Error(result.error);
@@ -1797,6 +1960,12 @@ async function send(action,fields={}) {
   } catch(e) {
     if(epoch!==portEpoch||id<received||stopPending&&action!=='stop')return;
     received=id;
+    // A missing acknowledgement ends the BLE session. Never renew a lease
+    // with a heartbeat after a failed motion command or a lost Stop.
+    if(transport==='ble'){
+      closeBluetooth(ble,e.message||'Bluetooth error. Reconnect to continue.');
+      return;
+    }
     const needStop=action!=='stop'&&transport!=='sim'&&
       (runHasMotor||['velocity','position','check'].includes(action)||(latest&&!latest.otherOwner&&latest.mode!=='stopped'));
     // An unacknowledged stop must never be followed by polls extending the old lease.
@@ -1806,7 +1975,7 @@ async function send(action,fields={}) {
   }
 }
 async function poll() {
-  if(document.hidden||polling||submitting||stopPending||(transport==='usb'&&!usb))return;
+  if(document.hidden||polling||submitting||stopPending||missingLink())return;
   const epoch=portEpoch;
   polling=true;
   try{await send('poll');}finally{if(epoch===portEpoch)polling=false;}
@@ -1829,20 +1998,46 @@ async function command(action,fields={},keepError=false) {
   }
 }
 el('link').onclick=()=>{
+  if(portBusy&&!ble)return;
   const simulation=transport==='sim';
   let panel='';
   if(transport==='wifi'){
     panel='<p>Servo Lab talks directly to the ESP32-C3 on its local Wi-Fi network. Keep this tab visible while running a project.</p>'+
-      '<a href="/" download="servo_lab.html" class="action">Download USB &amp; simulator page</a>'+
-      '<p class="helptext">Open the downloaded file in desktop Chrome or Edge to try the simulator or connect over USB.</p>';
+      '<a href="/" download="servo_lab.html" class="action">Download Servo Lab</a>'+
+      '<p class="helptext">Open the file on your computer to use Bluetooth, USB or the simulator. For Bluetooth, set RADIO to "ble" in main.py and restart the board.</p>';
+  }else if(ble){
+    panel='<p class="linkNote" id="bleInfo"></p><p>Keep this tab visible while driving. Disconnecting releases the shaft if this page is driving it.</p>'+
+      '<button id="ble" class="light">'+icon('ble')+(ble.ready?'Disconnect Bluetooth':'Cancel connection')+'</button>';
+  }else if(usb){
+    panel='<p>This page controls the motor over USB. Disconnect before switching to Bluetooth.</p>'+
+      '<button id="usb" class="light">'+icon('usb')+'Disconnect USB</button>';
   }else{
-    panel='<p>'+(simulation?'The on-screen motor is simulated. To drive the real servo, close Thonny and connect the ESP32-C3 over USB.':'USB control uses the running MicroPython controller. Close any other serial monitor before connecting.')+'</p>';
-    if(navigator.serial)panel+='<button id="usb" class="solid">'+(usb?'Disconnect USB':'Connect USB')+'</button>';
-    else panel+='<p>USB requires a locally opened copy in desktop Chrome or Edge.</p>';
-    if(!simulation&&!usb)panel+='<button id="simulate" class="light">Start simulator</button>';
-    panel+='<hr><p class="muted">For Wi-Fi, join SmartMotor-C3 and open the address printed at startup.</p>';
+    const available=window.isSecureContext&&navigator.bluetooth?.requestDevice;
+    panel='<p>'+(simulation?'You’re using the simulator. ':'')+'Power on the motor, then select its <b>SAM-XXXX</b> name in the Bluetooth picker. Keep the shaft clear.</p>';
+    if(!available)panel+='<p class="linkNote">Bluetooth is unavailable here. Open servo_lab.html in desktop Chrome or Edge from your computer, localhost or HTTPS.</p>';
+    panel+='<div class="linkChoices"><button id="ble" class="solid" '+(available?'':'disabled')+'>'+icon('ble')+'Connect Bluetooth</button>';
+    if(navigator.serial)panel+='<button id="usb" class="light">'+icon('usb')+'Connect USB</button>';
+    if(!simulation)panel+='<button id="simulate" class="light">'+icon('monitor')+'Start simulator</button>';
+    panel+='</div><hr><p class="muted">'+(navigator.serial?'Close Thonny before using USB. ':'')+'For Wi-Fi, set RADIO to "wifi", reset the board and join SmartMotor-C3.</p>';
   }
-  openModal(simulation?'Simulator':transport==='wifi'?'Motor Wi-Fi':'USB connection',panel);
+  openModal(transport==='wifi'?'Motor Wi-Fi':ble?'Bluetooth connection':usb?'USB connection':'Connect a motor',panel);
+  if(el('bleInfo'))el('bleInfo').textContent=(online?'Connected to ':'Connecting to ')+ble.name;
+  if(el('ble'))el('ble').onclick=async()=>{
+    const link=ble;
+    modal.close();
+    if(link){
+      if(online&&latest&&!latest.otherOwner&&latest.mode!=='stopped')await stopAll();
+      closeBluetooth(link);
+      return;
+    }
+    if(portBusy)return;
+    portBusy=true;
+    try{
+      if(playing)endProject();
+      await openBluetooth();
+    }catch(e){if(e.name!=='NotFoundError')hint('Bluetooth connection failed. '+e.message,5500);}
+    finally{portBusy=false;}
+  };
   if(el('usb'))el('usb').onclick=async()=>{
     if(portBusy)return;
     portBusy=true;modal.close();
@@ -1874,7 +2069,7 @@ function suspend(){
   }else void command('stop');
 }
 document.addEventListener('visibilitychange',()=>{if(document.hidden)suspend();else void poll();});
-window.addEventListener('pagehide',suspend);
+window.addEventListener('pagehide',()=>{suspend();if(ble)closeBluetooth(ble);});
 window.addEventListener('resize',()=>{fit();drawPlots();});
 buildDial();drawShelf();paintGraph();fit();updateConnection();
 void poll();
